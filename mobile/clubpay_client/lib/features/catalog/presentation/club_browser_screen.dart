@@ -728,7 +728,9 @@ class _ClubDetailScreenState extends ConsumerState<ClubDetailScreen> {
                       title: pc.label,
                       subtitle: pc.selectable
                           ? context.l.selectThisPc
-                          : _pcSubtitle(context, pc),
+                          : (pc.wakeable || pc.status == 'reserved')
+                          ? _pcSubtitle(context, pc)
+                          : null,
                       trailing: Text(
                         pc.selectable
                             ? context.l.available
@@ -770,6 +772,8 @@ class _ClubDetailScreenState extends ConsumerState<ClubDetailScreen> {
 String _statusLabel(BuildContext context, String status) => switch (status) {
   'occupied' || 'frozen' => context.l.occupied,
   'sleeping' => context.l.sleeping,
+  'not_connected' => context.l.pcNotConnected,
+  'offline' || 'unknown' => context.l.noConnection,
   _ => context.l.maintenance,
 };
 

@@ -174,6 +174,20 @@ func (relay *EdgeWOLRelay) clientForClub(clubID string) *edgeWOLClient {
 	return relay.clients[strings.TrimSpace(clubID)]
 }
 
+func (relay *EdgeWOLRelay) ConnectedClubs() []string {
+	relay.mu.RLock()
+	defer relay.mu.RUnlock()
+	clubs := make([]string, 0, len(relay.clients))
+	for clubID, client := range relay.clients {
+		select {
+		case <-client.done:
+		default:
+			clubs = append(clubs, clubID)
+		}
+	}
+	return clubs
+}
+
 func (relay *EdgeWOLRelay) complete(result edgeWOLResult) {
 	relay.mu.RLock()
 	pending := relay.pending[result.CommandID]

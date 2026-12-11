@@ -540,6 +540,9 @@ class AppLocalizationsUz extends AppLocalizations {
   String get noConnection => 'Aloqa yo‘q';
 
   @override
+  String get pcNotConnected => 'Ulanmagan';
+
+  @override
   String get selectThisPc => 'Bo‘sh — shu kompyuterni tanlash';
 
   @override

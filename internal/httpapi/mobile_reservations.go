@@ -327,11 +327,14 @@ func (s *Server) handleMobileReservationStart(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	var token string
+	var token, status string
 	err := s.db.QueryRow(r.Context(), `
-		SELECT COALESCE(q.public_token, '')
+		SELECT COALESCE(q.public_token, ''),
+		       CASE WHEN z.status = 'active' THEN state.status ELSE 'maintenance' END
 		FROM mobile_reservations r
 		JOIN pc_refs pc ON pc.id=r.pc_ref_id
+		JOIN zones z ON z.id=pc.zone_id
+		CROSS JOIN LATERAL pc_operational_state(pc, $3, $4) state
 		LEFT JOIN LATERAL (
 			SELECT public_token FROM qr_codes
 			WHERE pc_ref_id=pc.id AND type='static_pc' AND status='active'
@@ -341,7 +344,7 @@ func (s *Server) handleMobileReservationStart(w http.ResponseWriter, r *http.Req
 		  AND r.starts_at - interval '15 minutes' <= now()
 		  AND r.starts_at + interval '15 minutes' >= now()
 		FOR UPDATE OF r
-	`, id, p.ID).Scan(&token)
+	`, id, p.ID, s.pcPresenceMode(), s.pcWakeScope()).Scan(&token, &status)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusConflict, "reservation_not_active")
 		return
@@ -350,7 +353,7 @@ func (s *Server) handleMobileReservationStart(w http.ResponseWriter, r *http.Req
 		mobileInternal(w)
 		return
 	}
-	if token == "" {
+	if token == "" || !isPayablePCStatus(status) {
 		writeError(w, http.StatusConflict, "reservation_pc_unavailable")
 		return
 	}

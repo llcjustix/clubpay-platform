@@ -40,6 +40,7 @@ class ClubComputer {
     required this.number,
     required this.status,
     required this.token,
+    this.canWake,
     this.reservationStartsAt,
     this.reservationEndsAt,
     this.reservedByMe = false,
@@ -48,15 +49,17 @@ class ClubComputer {
   final int number;
   final DateTime? reservationStartsAt, reservationEndsAt;
   final bool reservedByMe;
+  final bool? canWake;
   bool get selectable =>
       token.isNotEmpty && (status == 'available' || status == 'sleeping');
-  bool get wakeable => status == 'sleeping' || status == 'offline';
+  bool get wakeable => canWake ?? (status == 'sleeping' || status == 'offline');
   factory ClubComputer.fromJson(Map<String, dynamic> json) => ClubComputer(
     id: json['id'] as String,
     label: json['label'] as String,
     number: (json['number'] as num).toInt(),
     status: json['status'] as String,
     token: json['qr_token'] as String? ?? '',
+    canWake: json['can_wake'] as bool?,
     reservationStartsAt: json['reservation_starts_at'] == null
         ? null
         : DateTime.parse(json['reservation_starts_at'] as String).toLocal(),

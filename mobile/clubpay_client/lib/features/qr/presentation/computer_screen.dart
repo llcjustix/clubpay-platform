@@ -139,7 +139,11 @@ class _ComputerScreenState extends ConsumerState<ComputerScreen> {
           _ => l.mock,
         };
         final extension = pc.type == 'session_extend';
-        final status = widget.reservationId != null
+        final status = pc.status == 'not_connected'
+            ? l.pcNotConnected
+            : (pc.status == 'offline' || pc.status == 'unknown')
+            ? l.noConnection
+            : widget.reservationId != null
             ? l.ownReservation
             : extension
             ? l.ownActiveSession

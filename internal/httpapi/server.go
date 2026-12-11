@@ -1235,12 +1235,16 @@ func (s *Server) handleBackofficeCreatePC(w http.ResponseWriter, r *http.Request
 	defer func() {
 		_ = tx.Rollback(r.Context())
 	}()
+	initialStatus := defaultString(req.Status, "available")
+	if s.pcPresenceMode() != "cached" && initialStatus == "available" {
+		initialStatus = "unknown"
+	}
 	var id string
 	err = tx.QueryRow(r.Context(), `
 		INSERT INTO pc_refs (club_id, zone_id, external_pc_id, number, label, mac_address, status_cache)
-		VALUES ($1, $2, $3, $4, $5, NULLIF($6, ''), COALESCE(NULLIF($7, ''), 'available'))
+		VALUES ($1, $2, $3, $4, $5, NULLIF($6, ''), $7)
 		RETURNING id
-	`, clubID, req.ZoneID, externalPCID, req.Number, label, macAddress, req.Status).Scan(&id)
+	`, clubID, req.ZoneID, externalPCID, req.Number, label, macAddress, initialStatus).Scan(&id)
 	if err != nil {
 		if writeConflictIfUnique(w, err, "pc number or Core external_pc_id already exists in this club") {
 			return
@@ -1718,13 +1722,14 @@ func (s *Server) handleQR(w http.ResponseWriter, r *http.Request) {
 	var qrType, zoneStatus string
 	err := s.db.QueryRow(ctx, `
 		SELECT q.type, COALESCE(q.session_grant_id::text, ''), q.expires_at,
-		       c.id, c.name, p.id, p.external_pc_id, p.number, p.label, p.status_cache, z.id, z.name, z.hourly_price_tiyin, z.status,
+		       c.id, c.name, p.id, p.external_pc_id, p.number, p.label, state.status, z.id, z.name, z.hourly_price_tiyin, z.status,
 			       COALESCE(c.click_merchant_id, ''), COALESCE(c.click_service_id, ''), COALESCE(c.click_merchant_user_id, ''), COALESCE(c.click_secret_key, ''),
 			       COALESCE(c.payme_merchant_id, ''), COALESCE(c.payme_secret_key, '')
 			FROM qr_codes q
 		JOIN pc_refs p ON p.id = q.pc_ref_id
 		JOIN clubs c ON c.id = q.club_id
 		JOIN zones z ON z.id = p.zone_id
+		CROSS JOIN LATERAL pc_operational_state(p, $2, $3) state
 			WHERE q.public_token = $1 AND q.status = 'active' AND q.type IN ('static_pc', 'session_extend')
 			  AND c.status = 'active' AND z.status <> 'deleted' AND p.status_cache <> 'deleted'
 			  AND (q.type <> 'session_extend' OR (
@@ -1734,7 +1739,7 @@ func (s *Server) handleQR(w http.ResponseWriter, r *http.Request) {
 			        AND COALESCE(g.grace_ends_at, g.planned_ends_at, g.accepted_at + make_interval(secs => g.duration_seconds), g.accepted_at + make_interval(mins => g.duration_minutes)) > now()
 			    )
 			  ))
-		`, token).Scan(
+		`, token, s.pcPresenceMode(), s.pcWakeScope()).Scan(
 		&qrType, &pc.SessionGrantID, &pc.SessionQRExpiresAt,
 		&pc.ClubID, &pc.ClubName, &pc.PCID, &pc.ExternalPCID, &pc.Number, &pc.Label, &pc.Status, &pc.ZoneID, &pc.ZoneName, &pc.HourlyPriceTiyin,
 		&zoneStatus, &pc.ClickMerchantID, &pc.ClickServiceID, &pc.ClickMerchantUserID, &pc.ClickSecretKey, &pc.PaymeMerchantID, &pc.PaymeSecretKey,
@@ -1891,7 +1896,7 @@ func (s *Server) handleCreateCheckout(w http.ResponseWriter, r *http.Request) {
 	}
 	var orderSeed checkoutSeed
 	err := s.db.QueryRow(ctx, `
-			SELECT q.type, c.id, c.name, p.id, p.external_pc_id, p.status_cache, z.id, z.hourly_price_tiyin,
+			SELECT q.type, c.id, c.name, p.id, p.external_pc_id, state.status, z.id, z.hourly_price_tiyin,
 			       COALESCE(c.click_merchant_id, ''), COALESCE(c.click_service_id, ''), COALESCE(c.click_merchant_user_id, ''), COALESCE(c.click_secret_key, ''),
 			       COALESCE(c.click_club_cntrg_id, ''), COALESCE(c.click_platform_cntrg_id, ''),
 			       COALESCE(c.payme_merchant_id, ''), COALESCE(c.payme_secret_key, ''),
@@ -1902,6 +1907,7 @@ func (s *Server) handleCreateCheckout(w http.ResponseWriter, r *http.Request) {
 		JOIN clubs c ON c.id = q.club_id
 		JOIN pc_refs p ON p.id = q.pc_ref_id
 		JOIN zones z ON z.id = p.zone_id
+		CROSS JOIN LATERAL pc_operational_state(p, $2, $3) state
 		WHERE q.public_token = $1 AND q.status = 'active'
 			  AND c.status = 'active' AND z.status = 'active' AND p.status_cache <> 'deleted'
 			  AND (q.type <> 'session_extend' OR (
@@ -1911,7 +1917,7 @@ func (s *Server) handleCreateCheckout(w http.ResponseWriter, r *http.Request) {
 			        AND COALESCE(g.grace_ends_at, g.planned_ends_at, g.accepted_at + make_interval(secs => g.duration_seconds), g.accepted_at + make_interval(mins => g.duration_minutes)) > now()
 			    )
 			  ))
-		`, req.QRToken).Scan(
+		`, req.QRToken, s.pcPresenceMode(), s.pcWakeScope()).Scan(
 		&orderSeed.QRType,
 		&orderSeed.ClubID, &orderSeed.ClubName, &orderSeed.PCID, &orderSeed.ExternalPCID, &orderSeed.PCStatus,
 		&orderSeed.ZoneID, &orderSeed.HourlyPriceTiyin,
@@ -3227,12 +3233,6 @@ func (s *Server) processCoreEvent(ctx context.Context, req coreEventRequest) (ma
 		status := normalizeCoreStatus(defaultString(stringFromPayload(req.Payload, "status"), stringFromPayload(req.Payload, "pc_state")))
 		if req.ExternalPCID != "" && isKnownPCStatus(status) {
 			_, err = s.db.Exec(ctx, `UPDATE pc_refs SET status_cache = $1 WHERE external_pc_id = $2`, status, req.ExternalPCID)
-		} else if req.ExternalPCID != "" {
-			_, err = s.db.Exec(ctx, `
-				UPDATE pc_refs
-				SET status_cache = CASE WHEN status_cache IN ('offline', 'unknown') THEN 'available' ELSE status_cache END
-				WHERE external_pc_id = $1
-			`, req.ExternalPCID)
 		}
 		// The WebSocket agent_online contract has no state field.  Ask the
 		// connected Agent for its real state after this event returns instead of
@@ -3562,9 +3562,9 @@ func (s *Server) handleEdgeEvents(w http.ResponseWriter, r *http.Request) {
 			payload, _ := json.Marshal(event.Payload)
 			_, err := s.db.Exec(r.Context(), `
 				INSERT INTO core_events (event_id, event_type, club_id, external_pc_id, core_session_id, grant_id, payload, occurred_at, status, processed_at)
-				VALUES ($1, $2, $3, $4, $5, NULLIF($6, '')::uuid, $7, $8, 'processed', now())
+				VALUES ($1, $2, $3, $4, $5, NULLIF($6, '')::uuid, $7::jsonb || jsonb_build_object('_controller_node_id', NULLIF($9, '')), $8, 'processed', now())
 				ON CONFLICT (event_id) DO NOTHING
-			`, event.EventID, "edge_"+event.Type, req.ClubID, event.ExternalPCID, event.CoreSessionID, event.GrantID, payload, occurredAt)
+			`, event.EventID, "edge_"+event.Type, req.ClubID, event.ExternalPCID, event.CoreSessionID, event.GrantID, payload, occurredAt, nodeID)
 			if err != nil {
 				writeError(w, http.StatusBadRequest, err.Error())
 				return
@@ -3609,8 +3609,6 @@ func (s *Server) handleEdgeEvents(w http.ResponseWriter, r *http.Request) {
 			status := normalizeCoreStatus(defaultString(stringFromPayload(event.Payload, "status"), stringFromPayload(event.Payload, "pc_state")))
 			if event.ExternalPCID != "" && isKnownPCStatus(status) {
 				_, _ = s.db.Exec(r.Context(), `UPDATE pc_refs SET status_cache = $1 WHERE club_id = $2 AND external_pc_id = $3`, status, req.ClubID, event.ExternalPCID)
-			} else if event.Type == "agent_online" && event.ExternalPCID != "" {
-				_, _ = s.db.Exec(r.Context(), `UPDATE pc_refs SET status_cache = CASE WHEN status_cache IN ('offline','unknown') THEN 'available' ELSE status_cache END WHERE club_id=$1 AND external_pc_id=$2`, req.ClubID, event.ExternalPCID)
 			}
 		case "session_started", "session_extended", "session_ended":
 			// A Manager owns the LAN Agent connection but intentionally does not
@@ -5670,47 +5668,10 @@ func (s *Server) handleAdminPCs(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	rows, err := s.db.Query(r.Context(), `
-		SELECT p.id, p.external_pc_id, p.number, p.label,
-		       CASE WHEN z.status = 'maintenance' THEN 'maintenance' ELSE p.status_cache END AS display_status,
-		       z.id, z.name,
-		       CASE WHEN p.status_cache = 'occupied' AND z.status <> 'maintenance' THEN g.id ELSE NULL END,
-		       CASE
-		         WHEN p.status_cache = 'occupied' AND z.status <> 'maintenance' THEN COALESCE(GREATEST(FLOOR(EXTRACT(EPOCH FROM (g.effective_ends_at - now())))::int, 0), 0)
-		         ELSE 0
-		       END
-		FROM pc_refs p
-		JOIN zones z ON z.id = p.zone_id
-		LEFT JOIN LATERAL (
-			SELECT id, COALESCE(planned_ends_at, accepted_at + make_interval(secs => duration_seconds), accepted_at + make_interval(mins => duration_minutes)) AS effective_ends_at
-			FROM game_access_grants
-			WHERE pc_ref_id = p.id AND status = 'accepted'
-			ORDER BY accepted_at DESC NULLS LAST, created_at DESC
-			LIMIT 1
-		) g ON true
-		WHERE p.club_id = $1 AND p.status_cache <> 'deleted' AND z.status <> 'deleted'
-		ORDER BY p.number
-	`, clubID)
+	pcs, err := s.listOperationalPCs(r.Context(), clubID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
-	}
-	defer rows.Close()
-
-	pcs := make([]map[string]any, 0)
-	for rows.Next() {
-		var id, externalID, label, status, zoneID, zone string
-		var activeGrantID *string
-		var number int
-		var remainingSeconds int
-		if err := rows.Scan(&id, &externalID, &number, &label, &status, &zoneID, &zone, &activeGrantID, &remainingSeconds); err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		pcs = append(pcs, map[string]any{
-			"id": id, "external_pc_id": externalID, "number": number, "label": label, "status": status, "zone_id": zoneID, "zone": zone,
-			"active_grant_id": activeGrantID, "remaining_seconds": remainingSeconds,
-		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"pcs": pcs})
 }
@@ -5728,47 +5689,10 @@ func (s *Server) handleAdminCatalog(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	pcRows, err := s.db.Query(r.Context(), `
-		SELECT p.id, p.external_pc_id, p.number, p.label,
-		       CASE WHEN z.status = 'maintenance' THEN 'maintenance' ELSE p.status_cache END AS display_status,
-		       z.id, z.name,
-		       CASE WHEN p.status_cache = 'occupied' AND z.status <> 'maintenance' THEN g.id ELSE NULL END,
-		       CASE
-		         WHEN p.status_cache = 'occupied' AND z.status <> 'maintenance' THEN COALESCE(GREATEST(FLOOR(EXTRACT(EPOCH FROM (g.effective_ends_at - now())))::int, 0), 0)
-		         ELSE 0
-		       END
-		FROM pc_refs p
-		JOIN zones z ON z.id = p.zone_id
-		LEFT JOIN LATERAL (
-			SELECT id, COALESCE(planned_ends_at, accepted_at + make_interval(secs => duration_seconds), accepted_at + make_interval(mins => duration_minutes)) AS effective_ends_at
-			FROM game_access_grants
-			WHERE pc_ref_id = p.id AND status = 'accepted'
-			ORDER BY accepted_at DESC NULLS LAST, created_at DESC
-			LIMIT 1
-		) g ON true
-		WHERE p.club_id = $1 AND p.status_cache <> 'deleted' AND z.status <> 'deleted'
-		ORDER BY p.number
-	`, clubID)
+	pcs, err := s.listOperationalPCs(r.Context(), clubID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
-	}
-	defer pcRows.Close()
-
-	pcs := make([]map[string]any, 0)
-	for pcRows.Next() {
-		var id, externalID, label, status, zoneID, zone string
-		var activeGrantID *string
-		var number int
-		var remainingSeconds int
-		if err := pcRows.Scan(&id, &externalID, &number, &label, &status, &zoneID, &zone, &activeGrantID, &remainingSeconds); err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		pcs = append(pcs, map[string]any{
-			"id": id, "external_pc_id": externalID, "number": number, "label": label, "status": status, "zone_id": zoneID, "zone": zone,
-			"active_grant_id": activeGrantID, "remaining_seconds": remainingSeconds,
-		})
 	}
 
 	tariffRows, err := s.db.Query(r.Context(), `
@@ -5835,18 +5759,23 @@ func (s *Server) handleAdminPCStatus(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireClubRole(w, r, auth, clubID, "owner", "manager", "admin"); !ok {
 		return
 	}
-	var externalPCID string
+	var externalPCID, status string
 	err = s.db.QueryRow(r.Context(), `
-		SELECT external_pc_id
-		FROM pc_refs
-		WHERE id = $1 AND club_id = $2 AND status_cache <> 'deleted'
-	`, pcID, clubID).Scan(&externalPCID)
+		SELECT p.external_pc_id, CASE WHEN z.status = 'maintenance' THEN 'maintenance' ELSE state.status END
+		FROM pc_refs p JOIN zones z ON z.id = p.zone_id
+		CROSS JOIN LATERAL pc_operational_state(p, $3, $4) state
+		WHERE p.id = $1 AND p.club_id = $2 AND p.status_cache <> 'deleted'
+	`, pcID, clubID, s.pcPresenceMode(), s.pcWakeScope()).Scan(&externalPCID, &status)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "pc not found")
 		return
 	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if req.Status == "sleeping" && status != "available" {
+		writeError(w, http.StatusConflict, "PC is not available for sleep")
 		return
 	}
 	// Cloud does not hold the Agent's LAN WebSocket when a primary Manager or
@@ -5948,11 +5877,13 @@ func (s *Server) handleAdminPCWake(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var externalPCID string
+	var canWake bool
 	err = s.db.QueryRow(r.Context(), `
-		SELECT external_pc_id
-		FROM pc_refs
-		WHERE id = $1 AND status_cache <> 'deleted'
-	`, pcID).Scan(&externalPCID)
+		SELECT p.external_pc_id, state.can_wake AND z.status = 'active'
+		FROM pc_refs p JOIN zones z ON z.id = p.zone_id
+		CROSS JOIN LATERAL pc_operational_state(p, $2, $3) state
+		WHERE p.id = $1 AND p.status_cache <> 'deleted'
+	`, pcID, s.pcPresenceMode(), s.pcWakeScope()).Scan(&externalPCID, &canWake)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "pc not found")
 		return
@@ -5963,6 +5894,10 @@ func (s *Server) handleAdminPCWake(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.wakePC == nil {
 		writeError(w, http.StatusConflict, "wake-on-LAN is not configured for this club")
+		return
+	}
+	if !canWake {
+		writeError(w, http.StatusConflict, "PC cannot be awakened")
 		return
 	}
 	if err := s.wakePC(r.Context(), externalPCID); err != nil {
@@ -6630,11 +6565,12 @@ func (s *Server) handleCashSession(w http.ResponseWriter, r *http.Request) {
 	var amount, hourlyPriceTiyin int64
 	var duration, durationSeconds int
 	err = tx.QueryRow(ctx, `
-		SELECT p.club_id, p.external_pc_id, p.status_cache, z.hourly_price_tiyin
+		SELECT p.club_id, p.external_pc_id, state.status, z.hourly_price_tiyin
 		FROM pc_refs p
 		JOIN zones z ON z.id = p.zone_id
+		CROSS JOIN LATERAL pc_operational_state(p, $2, $3) state
 		WHERE p.id = $1 AND p.status_cache <> 'deleted' AND z.status = 'active'
-	`, req.PCID).Scan(&clubID, &externalPCID, &pcStatus, &hourlyPriceTiyin)
+	`, req.PCID, s.pcPresenceMode(), s.pcWakeScope()).Scan(&clubID, &externalPCID, &pcStatus, &hourlyPriceTiyin)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "pc not found")
 		return
@@ -6996,11 +6932,12 @@ func (s *Server) handleCheckVoucher(w http.ResponseWriter, r *http.Request) {
 		var pcID, pcClubID, pcStatus, qrType, zoneID, zoneName string
 		err = s.db.QueryRow(r.Context(), `
 				SELECT p.id, p.club_id, q.type,
-				       CASE WHEN z.status = 'maintenance' THEN 'maintenance' ELSE p.status_cache END,
+				       CASE WHEN z.status = 'maintenance' THEN 'maintenance' ELSE state.status END,
 				       z.id, z.name
 				FROM qr_codes q
 			JOIN pc_refs p ON p.id = q.pc_ref_id
 			JOIN zones z ON z.id = p.zone_id
+		CROSS JOIN LATERAL pc_operational_state(p, $2, $3) state
 			WHERE q.public_token = $1 AND q.status = 'active' AND p.status_cache <> 'deleted' AND z.status <> 'deleted'
 			  AND (q.type <> 'session_extend' OR (
 			    q.session_grant_id IS NOT NULL AND q.expires_at > now() AND EXISTS (
@@ -7009,7 +6946,7 @@ func (s *Server) handleCheckVoucher(w http.ResponseWriter, r *http.Request) {
 			        AND COALESCE(g.grace_ends_at, g.planned_ends_at, g.accepted_at + make_interval(secs => g.duration_seconds), g.accepted_at + make_interval(mins => g.duration_minutes)) > now()
 			    )
 			  ))
-			`, req.QRToken).Scan(&pcID, &pcClubID, &qrType, &pcStatus, &zoneID, &zoneName)
+			`, req.QRToken, s.pcPresenceMode(), s.pcWakeScope()).Scan(&pcID, &pcClubID, &qrType, &pcStatus, &zoneID, &zoneName)
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "QR token not found")
 			return
@@ -7088,10 +7025,11 @@ func (s *Server) redeemVoucherToPC(ctx context.Context, req redeemVoucherRequest
 	var pcID, pcClubID, externalPCID, pcStatus, qrType string
 	err = tx.QueryRow(ctx, `
 			SELECT p.id, p.club_id, p.external_pc_id, q.type,
-			       CASE WHEN z.status = 'maintenance' THEN 'maintenance' ELSE p.status_cache END
+			       CASE WHEN z.status = 'maintenance' THEN 'maintenance' ELSE state.status END
 			FROM qr_codes q
 			JOIN pc_refs p ON p.id = q.pc_ref_id
 		JOIN zones z ON z.id = p.zone_id
+		CROSS JOIN LATERAL pc_operational_state(p, $2, $3) state
 		WHERE q.public_token = $1 AND q.status = 'active' AND z.status <> 'deleted' AND p.status_cache <> 'deleted'
 		  AND (q.type <> 'session_extend' OR (
 			q.session_grant_id IS NOT NULL AND q.expires_at > now() AND EXISTS (
@@ -7100,7 +7038,7 @@ func (s *Server) redeemVoucherToPC(ctx context.Context, req redeemVoucherRequest
 			    AND COALESCE(g.grace_ends_at, g.planned_ends_at, g.accepted_at + make_interval(secs => g.duration_seconds), g.accepted_at + make_interval(mins => g.duration_minutes)) > now()
 			)
 		  ))
-		`, req.QRToken).Scan(&pcID, &pcClubID, &externalPCID, &qrType, &pcStatus)
+		`, req.QRToken, s.pcPresenceMode(), s.pcWakeScope()).Scan(&pcID, &pcClubID, &externalPCID, &qrType, &pcStatus)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, fmt.Errorf("QR token not found")
 	}
@@ -8271,10 +8209,12 @@ func (s *Server) handleMobilePCWake(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "pc_id is required")
 		return
 	}
-	var externalPCID, status string
-	err := s.db.QueryRow(r.Context(), `SELECT p.external_pc_id,p.status_cache
-FROM pc_refs p JOIN clubs c ON c.id=p.club_id
-WHERE p.id=$1 AND p.status_cache<>'deleted' AND c.status='active'`, pcID).Scan(&externalPCID, &status)
+	var externalPCID string
+	var canWake bool
+	err := s.db.QueryRow(r.Context(), `SELECT p.external_pc_id,state.can_wake
+FROM pc_refs p JOIN clubs c ON c.id=p.club_id JOIN zones z ON z.id=p.zone_id
+CROSS JOIN LATERAL pc_operational_state(p, $2, $3) state
+WHERE p.id=$1 AND p.status_cache<>'deleted' AND c.status='active' AND z.status='active'`, pcID, s.pcPresenceMode(), s.pcWakeScope()).Scan(&externalPCID, &canWake)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "pc not found")
 		return
@@ -8283,8 +8223,8 @@ WHERE p.id=$1 AND p.status_cache<>'deleted' AND c.status='active'`, pcID).Scan(&
 		mobileInternal(w)
 		return
 	}
-	if status != "sleeping" && status != "offline" {
-		writeError(w, http.StatusConflict, "pc is already online")
+	if !canWake {
+		writeError(w, http.StatusConflict, "PC cannot be awakened")
 		return
 	}
 	okRate, err := s.mobileRate(r.Context(), "wake:"+p.ID, 5, 15*time.Minute)
@@ -9810,15 +9750,15 @@ func (s *Server) refreshConnectedPCStatus(externalPCID string) {
 	if err != nil || !status.AgentOnline || !isKnownPCStatus(status.Status) {
 		return
 	}
-	result, err := s.db.Exec(ctx, `UPDATE pc_refs SET status_cache = $1 WHERE external_pc_id = $2`, status.Status, externalPCID)
-	if err == nil && result.RowsAffected() > 0 {
-		s.syncAfterCoreEvent(coreEventRequest{
-			EventID:      "status_refresh_" + randomHex(12),
-			EventType:    "pc_status_changed",
-			ExternalPCID: externalPCID,
-			OccurredAt:   time.Now().UTC().Format(time.RFC3339),
-			Payload:      map[string]any{"status": status.Status},
-		})
+	event := coreEventRequest{
+		EventID:      "status_refresh_" + randomHex(12),
+		EventType:    "pc_status_changed",
+		ExternalPCID: externalPCID,
+		OccurredAt:   time.Now().UTC().Format(time.RFC3339Nano),
+		Payload:      map[string]any{"status": status.Status},
+	}
+	if _, _, err := s.processCoreEvent(ctx, event); err == nil {
+		s.syncAfterCoreEvent(event)
 	}
 }
 
@@ -10286,7 +10226,7 @@ func (s *Server) syncCorePCStatus(ctx context.Context, pcID, externalPCID, fallb
 	// offline and overwrites the status that the edge snapshot just published.
 	// Only the primary edge Controller may query Core directly; Cloud and the
 	// Manager must use the synchronized cache.
-	if !s.edgeNodeMode() || strings.EqualFold(s.cfg.CoreMode, "mock") || externalPCID == "" {
+	if !s.edgeNodeMode() || s.pcPresenceMode() != "cached" || strings.EqualFold(s.cfg.CoreMode, "mock") || externalPCID == "" {
 		return fallback
 	}
 	status, err := s.core.GetPCStatus(ctx, externalPCID)

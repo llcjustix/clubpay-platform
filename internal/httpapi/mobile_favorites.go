@@ -25,20 +25,20 @@ func (s *Server) handleMobileFavorites(w http.ResponseWriter, r *http.Request) {
 	}
 	rows, err := s.queryMaps(r.Context(), `SELECT c.id AS club_id,c.name AS club_name,
       COALESCE(c.address,'') AS address,c.latitude,c.longitude,
-      CASE WHEN $2::boolean THEN COALESCE(c.controller_synced_at>now()-interval '45 seconds',false)
-        ELSE EXISTS(SELECT 1 FROM pc_refs live WHERE live.club_id=c.id AND live.status_cache IN ('available','sleeping','occupied','frozen')) END AS club_online,
-      COUNT(*) FILTER (WHERE p.status_cache IN ('available','sleeping') AND held.pc_ref_id IS NULL)::int AS available_pcs,
+      bool_or(state.status IN ('available','sleeping','occupied','frozen') OR state.can_wake) AS club_online,
+      COUNT(*) FILTER (WHERE state.status IN ('available','sleeping') AND held.pc_ref_id IS NULL)::int AS available_pcs,
       COUNT(*)::int AS total_pcs, true AS favorite
     FROM mobile_favorite_clubs f JOIN clubs c ON c.id=f.club_id
     JOIN pc_refs p ON p.club_id=c.id AND p.status_cache<>'deleted'
     JOIN zones z ON z.id=p.zone_id AND z.status='active'
+    CROSS JOIN LATERAL pc_operational_state(p, $2, $3) state
     LEFT JOIN LATERAL (SELECT r.pc_ref_id FROM mobile_reservations r
       WHERE r.pc_ref_id=p.id AND r.status IN ('confirmed','checked_in')
         AND r.starts_at-interval '15 minutes'<=now()
         AND r.starts_at+make_interval(mins=>r.duration_minutes+15)>now() LIMIT 1) held ON true
     WHERE f.player_id=$1 AND c.status='active'
-    GROUP BY c.id,c.name,c.address,c.latitude,c.longitude,c.controller_synced_at,f.created_at
-    ORDER BY f.created_at DESC`, p.ID, s.localNodeMode())
+    GROUP BY c.id,c.name,c.address,c.latitude,c.longitude,f.created_at
+    ORDER BY f.created_at DESC`, p.ID, s.pcPresenceMode(), s.pcWakeScope())
 	if err != nil {
 		mobileInternal(w)
 		return

@@ -556,6 +556,9 @@ class AppLocalizationsRu extends AppLocalizations {
   String get noConnection => 'Нет связи';
 
   @override
+  String get pcNotConnected => 'Не подключён';
+
+  @override
   String get selectThisPc => 'Свободен — выбрать этот ПК';
 
   @override

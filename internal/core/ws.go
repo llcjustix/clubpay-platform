@@ -507,7 +507,7 @@ func (c *WSController) unregisterClient(client *wsClient) {
 	go c.handleEvent(EventMessage{
 		Name:         "agent_offline",
 		EventID:      "agent_offline_" + safeCommandID(externalPCID) + "_" + unixMillis(),
-		TS:           time.Now().UTC().Format(time.RFC3339),
+		TS:           time.Now().UTC().Format(time.RFC3339Nano),
 		ExternalPCID: externalPCID,
 		Payload:      map[string]any{"external_pc_id": externalPCID},
 	})

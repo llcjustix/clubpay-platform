@@ -461,8 +461,9 @@ func (s *Server) redeemPlayerBalanceToPC(ctx context.Context, req redeemPlayerBa
 	var pcID, clubID, externalPCID, pcStatus, qrType string
 	err = tx.QueryRow(ctx, `
 		SELECT p.id, p.club_id, p.external_pc_id, q.type,
-		       CASE WHEN z.status = 'maintenance' THEN 'maintenance' ELSE p.status_cache END
+		       CASE WHEN z.status = 'maintenance' THEN 'maintenance' ELSE state.status END
 		FROM qr_codes q JOIN pc_refs p ON p.id = q.pc_ref_id JOIN zones z ON z.id = p.zone_id
+		CROSS JOIN LATERAL pc_operational_state(p, $3, $4) state
 		WHERE q.public_token = $1 AND q.status = 'active' AND z.status <> 'deleted' AND p.status_cache <> 'deleted'
         AND (NOT $2::boolean OR (
           EXISTS (SELECT 1 FROM clubs c WHERE c.id=p.club_id AND c.status='active')
@@ -471,7 +472,7 @@ func (s *Server) redeemPlayerBalanceToPC(ctx context.Context, req redeemPlayerBa
               AND g.pc_ref_id=p.id AND g.status='accepted'
               AND COALESCE(g.grace_ends_at,g.planned_ends_at)>now())))
         ))
-	`, req.QRToken, strings.HasPrefix(req.PlayerAuthToken, "mob_a_")).Scan(&pcID, &clubID, &externalPCID, &qrType, &pcStatus)
+	`, req.QRToken, strings.HasPrefix(req.PlayerAuthToken, "mob_a_"), s.pcPresenceMode(), s.pcWakeScope()).Scan(&pcID, &clubID, &externalPCID, &qrType, &pcStatus)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, fmt.Errorf("QR token not found")
 	}
