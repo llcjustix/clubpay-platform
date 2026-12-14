@@ -702,11 +702,11 @@ class _ClubDetailScreenState extends ConsumerState<ClubDetailScreen> {
             else
               const PageSkeleton(rows: 3),
           ] else ...[
-            if (snapshot.data!.address.isNotEmpty)
+            if (snapshot.data!.displayAddress.isNotEmpty)
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 0, 16, 20),
                 child: Text(
-                  snapshot.data!.address,
+                  snapshot.data!.displayAddress,
                   style: const TextStyle(color: ClubColors.muted),
                 ),
               ),
@@ -728,7 +728,9 @@ class _ClubDetailScreenState extends ConsumerState<ClubDetailScreen> {
                       title: pc.label,
                       subtitle: pc.selectable
                           ? context.l.selectThisPc
-                          : _pcSubtitle(context, pc),
+                          : (pc.wakeable || pc.status == 'reserved')
+                          ? _pcSubtitle(context, pc)
+                          : null,
                       trailing: Text(
                         pc.selectable
                             ? context.l.available
@@ -770,6 +772,8 @@ class _ClubDetailScreenState extends ConsumerState<ClubDetailScreen> {
 String _statusLabel(BuildContext context, String status) => switch (status) {
   'occupied' || 'frozen' => context.l.occupied,
   'sleeping' => context.l.sleeping,
+  'not_connected' => context.l.pcNotConnected,
+  'offline' || 'unknown' => context.l.noConnection,
   _ => context.l.maintenance,
 };
 
@@ -821,11 +825,11 @@ class ClubCatalogRow extends StatelessWidget {
                       fontSize: 13,
                     ),
                   ),
-                  if (club.address.isNotEmpty)
+                  if (club.displayAddress.isNotEmpty)
                     Padding(
                       padding: const EdgeInsets.only(top: 2),
                       child: Text(
-                        club.address,
+                        club.displayAddress,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(

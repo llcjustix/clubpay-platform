@@ -1,0 +1,83 @@
+name: Restore Justix club and PC names
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: prepare-justix-mobile-demo
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on:
+      group: jlearnx runner
+      labels: [self-hosted, docker, jlearnx]
+    steps:
+      - name: Rename Justix club and PCs while preserving club visibility
+        env:
+          DB_HOST: ${{ secrets.DB_HOST }}
+          DB_PORT: ${{ secrets.DB_PORT }}
+          DB_NAME: ${{ secrets.DB_NAME }}
+          DB_USER: ${{ secrets.DB_USER }}
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+        run: |
+          mapfile -t api_containers < <(docker ps --filter label=com.docker.compose.service=api --format '{{.ID}} {{.Image}}' | awk '/clubpay-api/ {print $1}')
+          if [ "${#api_containers[@]}" -ne 1 ]; then
+            echo 'Expected exactly one running ClubPay API container' >&2
+            exit 1
+          fi
+          task_network=$(docker inspect --format '{{range $name, $value := .NetworkSettings.Networks}}{{println $name}}{{end}}' "${api_containers[0]}" | head -1)
+          test -n "$task_network"
+          docker run --rm -i --network "$task_network" \
+            -e PGPASSWORD="$DB_PASSWORD" \
+            postgres:16-alpine \
+            psql "host=$DB_HOST port=$DB_PORT dbname=$DB_NAME user=$DB_USER sslmode=disable" \
+              -v ON_ERROR_STOP=1 <<'SQL'
+          BEGIN;
+          SET LOCAL lock_timeout = '10s';
+          SET LOCAL statement_timeout = '30s';
+          LOCK TABLE clubs, pc_refs IN SHARE ROW EXCLUSIVE MODE;
+          CREATE TEMP TABLE demo_target AS
+            SELECT id FROM clubs WHERE id='21bbd882-bf06-4f8d-b2f0-04cf8399c65a'
+              AND name IN ('CPB Physical Pilot', 'Justix Game Club');
+          DO $$
+          BEGIN
+            IF (SELECT count(*) FROM demo_target) <> 1 THEN
+              RAISE EXCEPTION 'Expected exactly one Justix demo club';
+            END IF;
+            IF (SELECT count(*) FROM pc_refs p JOIN demo_target t ON t.id=p.club_id
+                WHERE p.status_cache <> 'deleted') <> 2 THEN
+              RAISE EXCEPTION 'Expected exactly two demo PCs';
+            END IF;
+          END $$;
+          SELECT 'before_clubs' AS snapshot, id, name, status FROM clubs ORDER BY name;
+          SELECT 'before_pcs' AS snapshot, p.id, p.external_pc_id, p.number, p.label
+            FROM pc_refs p JOIN demo_target t ON t.id=p.club_id ORDER BY p.number;
+          CREATE TEMP TABLE demo_pc_names AS
+            SELECT p.id, row_number() OVER (ORDER BY p.number,p.created_at,p.id)::integer AS n
+            FROM pc_refs p JOIN demo_target t ON t.id=p.club_id
+            WHERE p.status_cache <> 'deleted';
+          UPDATE clubs SET name='Justix Game Club', status='active'
+            WHERE id IN (SELECT id FROM demo_target);
+          UPDATE pc_refs p SET label=d.n::text, number=d.n FROM demo_pc_names d WHERE p.id=d.id;
+          COMMIT;
+          SELECT pg_sleep(20);
+          SELECT 'after_clubs' AS snapshot, id, name, status FROM clubs ORDER BY name;
+          SELECT 'after_pcs' AS snapshot, p.id, p.number, p.label
+            FROM pc_refs p JOIN clubs c ON c.id=p.club_id
+            WHERE c.name='Justix Game Club' AND p.status_cache <> 'deleted' ORDER BY p.number;
+          DO $$
+          BEGIN
+            IF NOT EXISTS (SELECT 1 FROM clubs WHERE id='21bbd882-bf06-4f8d-b2f0-04cf8399c65a'
+                           AND name='Justix Game Club' AND status='active') THEN
+              RAISE EXCEPTION 'Club name was overwritten after saving';
+            END IF;
+            IF (SELECT count(*) FROM pc_refs WHERE club_id='21bbd882-bf06-4f8d-b2f0-04cf8399c65a'
+                AND status_cache <> 'deleted' AND number IN (1,2) AND label=number::text) <> 2 THEN
+              RAISE EXCEPTION 'PC names were overwritten after saving';
+            END IF;
+          END $$;
+          SQL

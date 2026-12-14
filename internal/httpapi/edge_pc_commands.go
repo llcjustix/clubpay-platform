@@ -122,11 +122,13 @@ func (s *Server) handleEdgePCCommandEnqueue(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	_ = s.controllerNodeForEdgeRequest(r.Context(), r, command.ClubID)
-	var externalPCID string
+	var externalPCID, status string
 	err := s.db.QueryRow(r.Context(), `
-		SELECT external_pc_id FROM pc_refs
-		WHERE id = $1 AND club_id = $2 AND status_cache <> 'deleted'
-	`, command.PCID, command.ClubID).Scan(&externalPCID)
+		SELECT p.external_pc_id, CASE WHEN z.status = 'maintenance' THEN 'maintenance' ELSE state.status END
+		FROM pc_refs p JOIN zones z ON z.id = p.zone_id
+		CROSS JOIN LATERAL pc_operational_state(p, $3, $4) state
+		WHERE p.id = $1 AND p.club_id = $2 AND p.status_cache <> 'deleted'
+	`, command.PCID, command.ClubID, s.pcPresenceMode(), s.pcWakeScope()).Scan(&externalPCID, &status)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "pc not found")
 		return
@@ -137,6 +139,10 @@ func (s *Server) handleEdgePCCommandEnqueue(w http.ResponseWriter, r *http.Reque
 	}
 	if command.ExternalPCID != "" && command.ExternalPCID != externalPCID {
 		writeError(w, http.StatusBadRequest, "pc does not match external_pc_id")
+		return
+	}
+	if command.DesiredStatus == "sleeping" && status != "available" {
+		writeError(w, http.StatusConflict, "PC is not available for sleep")
 		return
 	}
 	command.ExternalPCID = externalPCID

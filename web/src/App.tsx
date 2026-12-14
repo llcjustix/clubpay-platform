@@ -145,6 +145,7 @@ type PC = {
   status: string;
   zone_id: string;
   zone: string;
+  can_wake?: boolean;
   active_grant_id?: string;
   remaining_seconds?: number;
 };
@@ -1348,7 +1349,8 @@ function AdminPage({ auth, selectedClubID, currentPath, onClubChange, onLogout }
       setNowMs(fetchedAt);
       setOrders(orderPayload.orders || []);
       setGrants(grantPayload.grants || []);
-      setCashPCID((current) => (catalogPayload.pcs || []).some((pc) => pc.id === current) ? current : catalogPayload.pcs?.[0]?.id || '');
+      const cashPCs = (catalogPayload.pcs || []).filter(canUseCashPC);
+      setCashPCID((current) => cashPCs.some((pc) => pc.id === current) ? current : cashPCs[0]?.id || '');
     } finally {
       refreshingRef.current = false;
     }
@@ -1371,7 +1373,8 @@ function AdminPage({ auth, selectedClubID, currentPath, onClubChange, onLogout }
     return () => window.clearTimeout(timer);
   }, [catalog.pcs, catalogFetchedAtMs, nowMs]);
 
-  const selectedCashPC = catalog.pcs.find((pc) => pc.id === cashPCID);
+  const cashPCs = catalog.pcs.filter(canUseCashPC);
+  const selectedCashPC = cashPCs.find((pc) => pc.id === cashPCID);
   const selectedCashZone = catalog.zones.find((zone) => zone.id === selectedCashPC?.zone_id);
   const cashTariffs = useMemo(
     () => catalog.tariffs.filter((tariff) => tariff.zone_id === selectedCashPC?.zone_id),
@@ -1396,7 +1399,7 @@ function AdminPage({ auth, selectedClubID, currentPath, onClubChange, onLogout }
   }, [cashAmountUZS, cashPCID, cashTariffID, cashTariffs]);
 
   async function startCashSession() {
-    if (!cashPCID || (!cashTariffID && !cashAmountUZS)) return;
+    if (!selectedCashPC || (!cashTariffID && !cashAmountUZS)) return;
     await api('/api/admin/cash-sessions', {
       method: 'POST',
       body: JSON.stringify({
@@ -1418,7 +1421,7 @@ function AdminPage({ auth, selectedClubID, currentPath, onClubChange, onLogout }
     });
     if (result.status === 'queued') {
       setMessage(status === 'sleeping'
-        ? 'Команда выключения отправлена основному Controller.'
+        ? 'Команда сна отправлена контроллеру.'
         : 'Команда отправлена основному Controller.');
     }
     refresh();
@@ -1520,8 +1523,9 @@ function AdminPage({ auth, selectedClubID, currentPath, onClubChange, onLogout }
       <div className="form-grid one-col compact-form">
         <label>
           Компьютер
-          <select value={cashPCID} onChange={(event) => setCashPCID(event.target.value)}>
-            {catalog.pcs.map((pc) => <option key={pc.id} value={pc.id}>{pc.label} · {pc.zone}</option>)}
+          <select value={cashPCID} disabled={cashPCs.length === 0} onChange={(event) => setCashPCID(event.target.value)}>
+            {cashPCs.length === 0 && <option value="">Нет доступных ПК</option>}
+            {cashPCs.map((pc) => <option key={pc.id} value={pc.id}>{pc.label} · {pc.zone}</option>)}
           </select>
         </label>
         <label>
@@ -1559,7 +1563,7 @@ function AdminPage({ auth, selectedClubID, currentPath, onClubChange, onLogout }
           </select>
         </label>
       </div>
-      <Button full icon={<Play size={16} />} onClick={startCashSession} disabled={!cashPCID || (!cashTariffID && !cashAmountUZS)}>
+      <Button full icon={<Play size={16} />} onClick={startCashSession} disabled={!selectedCashPC || (!cashTariffID && !cashAmountUZS)}>
         {cashButtonAmount ? `Запустить на ${formatUZS(cashButtonAmount)}` : 'Запустить сессию'}
       </Button>
     </section>
@@ -1664,6 +1668,8 @@ function AdminPage({ auth, selectedClubID, currentPath, onClubChange, onLogout }
           <option value="available">Свободные</option>
           <option value="occupied">Занятые</option>
           <option value="sleeping">Сон</option>
+          <option value="not_connected">Не подключены</option>
+          <option value="offline">Нет связи</option>
           <option value="maintenance">Ремонт</option>
         </select>
       </div>
@@ -1692,20 +1698,20 @@ function AdminPage({ auth, selectedClubID, currentPath, onClubChange, onLogout }
                   </td>
                   <td>{pc.zone}</td>
                   <td><StatusBadge status={pc.status} /></td>
-                  <td><span className={`remaining ${pc.status === 'occupied' ? 'active' : ''}`}>{pc.status === 'occupied' ? formatRemainingTime(remainingSeconds) : '-'}</span></td>
+                  <td><span className={`remaining ${pc.active_grant_id ? 'active' : ''}`}>{pc.active_grant_id ? formatRemainingTime(remainingSeconds) : '-'}</span></td>
                   <td>
                     <div className="table-actions">
-                      {pc.status === 'sleeping' ? (
+                      {(pc.can_wake ?? pc.status === 'sleeping') ? (
                         <Button size="sm" variant="success" icon={<Power size={14} />} onClick={() => wakePC(pc.id)}>Включить</Button>
                       ) : pc.status === 'available' ? (
-                        <Button size="sm" variant="secondary" icon={<Power size={14} />} onClick={() => setPCStatus(pc.id, 'sleeping')}>Выключить</Button>
+                        <Button size="sm" variant="secondary" icon={<Power size={14} />} onClick={() => setPCStatus(pc.id, 'sleeping')}>Перевести в сон</Button>
                       ) : pc.status === 'occupied' && activeGrant ? (
                         <Button size="sm" variant="secondary" icon={<Power size={14} />} onClick={() => openEndSession(activeGrant)}>Завершить</Button>
-                      ) : (
+                      ) : ['maintenance', 'blocked'].includes(pc.status) ? (
                         <Button size="sm" variant={pc.status === 'maintenance' ? 'secondary' : 'danger'} icon={<Wrench size={14} />} onClick={() => setPCStatus(pc.id, pc.status === 'maintenance' ? 'available' : 'maintenance')}>
                           {pc.status === 'maintenance' ? 'Вернуть' : 'Ремонт'}
                         </Button>
-                      )}
+                      ) : null}
                     </div>
                   </td>
                 </tr>
@@ -1722,21 +1728,21 @@ function AdminPage({ auth, selectedClubID, currentPath, onClubChange, onLogout }
             <article className={`mobile-pc-row ${selectedPCID === pc.id ? 'selected' : ''}`} key={pc.id}>
               <button type="button" className="mobile-pc-main" onClick={() => setSelectedPCID(selectedPCID === pc.id ? '' : pc.id)}>
                 <span><strong>{pc.label}</strong><small>{pc.zone} · {pc.external_pc_id}</small></span>
-                <span className="mobile-pc-state"><StatusBadge status={pc.status} /><code>{pc.status === 'occupied' ? formatRemainingTime(remainingSeconds) : '-'}</code></span>
+                <span className="mobile-pc-state"><StatusBadge status={pc.status} /><code>{pc.active_grant_id ? formatRemainingTime(remainingSeconds) : '-'}</code></span>
               </button>
               {selectedPCID === pc.id && (
                 <div className="mobile-pc-actions">
-                  {pc.status === 'sleeping' ? (
+                  {(pc.can_wake ?? pc.status === 'sleeping') ? (
                     <Button size="sm" variant="success" icon={<Power size={14} />} onClick={() => wakePC(pc.id)}>Включить компьютер</Button>
                   ) : pc.status === 'available' ? (
-                    <Button size="sm" variant="secondary" icon={<Power size={14} />} onClick={() => setPCStatus(pc.id, 'sleeping')}>Выключить компьютер</Button>
+                    <Button size="sm" variant="secondary" icon={<Power size={14} />} onClick={() => setPCStatus(pc.id, 'sleeping')}>Перевести в сон</Button>
                   ) : pc.status === 'occupied' && activeGrant ? (
                     <Button size="sm" variant="secondary" icon={<Power size={14} />} onClick={() => openEndSession(activeGrant)}>Завершить сессию</Button>
-                  ) : (
+                  ) : ['maintenance', 'blocked'].includes(pc.status) ? (
                     <Button size="sm" variant={pc.status === 'maintenance' ? 'secondary' : 'danger'} icon={<Wrench size={14} />} onClick={() => setPCStatus(pc.id, pc.status === 'maintenance' ? 'available' : 'maintenance')}>
                       {pc.status === 'maintenance' ? 'Вернуть в зал' : 'Ремонт'}
                     </Button>
-                  )}
+                  ) : null}
                 </div>
               )}
             </article>
@@ -2341,7 +2347,7 @@ function SettingsPage({ auth, selectedClubID, currentPath, onClubChange, onLogou
       label: pcForm.label,
       external_pc_id: pcForm.external_pc_id || uniqueExternalPCID(pcForm.label || '', settings?.pcs || [], pcForm.id),
 		mac_address: pcForm.mac_address || '',
-      status: pcForm.id ? pcForm.status || 'available' : 'available',
+      status: pcForm.id ? pcForm.status : undefined,
     };
     const path = pcForm.id ? `/api/backoffice/pcs/${pcForm.id}` : `/api/backoffice/clubs/${selectedClubID}/pcs`;
     await persistSettings(
@@ -3589,10 +3595,14 @@ function slugifyClient(value: string) {
 }
 
 function remainingSecondsForPC(pc: PC, nowMs: number, fetchedAtMs: number) {
-  if (pc.status !== 'occupied') return 0;
+  if (!pc.active_grant_id) return 0;
   const serverSeconds = Math.max(0, Math.floor(pc.remaining_seconds || 0));
   const elapsedSeconds = Math.max(0, Math.floor((nowMs - fetchedAtMs) / ADMIN_REFRESH_MS) * (ADMIN_REFRESH_MS / 1000));
   return Math.max(0, Math.floor(serverSeconds - elapsedSeconds));
+}
+
+function canUseCashPC(pc: PC) {
+  return isPayableStatus(pc.status) || (pc.status === 'occupied' && Boolean(pc.active_grant_id));
 }
 
 function formatRemainingTime(seconds?: number) {
@@ -3649,6 +3659,8 @@ function pcStatusLabel(status: string) {
     frozen: 'Время закончилось',
     maintenance: 'Ремонт',
     offline: 'Нет связи',
+    not_connected: 'Не подключён',
+    unknown: 'Ожидает статус',
     blocked: 'Заблокирован',
   };
   return labels[status] || status;

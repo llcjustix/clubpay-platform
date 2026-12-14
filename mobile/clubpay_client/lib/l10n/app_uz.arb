@@ -213,6 +213,7 @@
   },
   "availablePcsCount": "{total} tadan {available} ta bo‘sh kompyuter",
   "noConnection": "Aloqa yo‘q",
+  "pcNotConnected": "Ulanmagan",
   "selectThisPc": "Bo‘sh — shu kompyuterni tanlash",
   "clubNoZones": "Bu klubda hozircha mavjud zonalar yo‘q.",
   "supportUnavailable": "Qo‘llab-quvvatlash vaqtincha ishlamayapti. Keyinroq urinib ko‘ring.",

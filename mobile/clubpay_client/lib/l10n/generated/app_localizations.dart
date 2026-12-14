@@ -1046,6 +1046,12 @@ abstract class AppLocalizations {
   /// **'Нет связи'**
   String get noConnection;
 
+  /// No description provided for @pcNotConnected.
+  ///
+  /// In ru, this message translates to:
+  /// **'Не подключён'**
+  String get pcNotConnected;
+
   /// No description provided for @selectThisPc.
   ///
   /// In ru, this message translates to:
