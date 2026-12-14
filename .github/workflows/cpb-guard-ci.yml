@@ -2,7 +2,7 @@ name: CPB guard CI
 on:
   pull_request:
   push:
-    branches: ['codex/cpb-controller-guard']
+    branches: ['codex/cpb-controller-guard', 'codex/cpb-integration-*']
 permissions:
   contents: read
 jobs:

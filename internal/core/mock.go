@@ -12,6 +12,12 @@ import (
 )
 
 type PCStatus struct {
+	AgentVersion     string     `json:"agent_version,omitempty"`
+	UpdateState      string     `json:"update_state,omitempty"`
+	UpdateVersion    string     `json:"update_version,omitempty"`
+	UpdateError      string     `json:"update_error,omitempty"`
+	UpdateAttempt    int        `json:"update_attempt,omitempty"`
+	UpdateRetryAfter string     `json:"update_retry_after,omitempty"`
 	AgentCritical    *bool      `json:"agent_critical,omitempty"`
 	ExternalPCID     string     `json:"external_pc_id"`
 	Status           string     `json:"status"`

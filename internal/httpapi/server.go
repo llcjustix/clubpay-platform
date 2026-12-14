@@ -48,6 +48,7 @@ type Server struct {
 	agentUpdateMu        sync.Mutex
 	agentUpdate          core.AgentUpdateCommand
 	agentUpdateScheduled map[string]string
+	agentUpdateNextCheck map[string]time.Time
 	agentUpdateLast      string
 }
 
@@ -196,6 +197,7 @@ func (s *Server) Routes() http.Handler {
 	s.mobileRoutes(mux)
 	mux.HandleFunc("POST /api/cpb/v1/stations", s.handleBootStation)
 	mux.HandleFunc("POST /api/cpb/v1/guard", s.handleBootGuard)
+	mux.HandleFunc("POST /api/cpb/v1/maintenance", s.handleBootMaintenance)
 	mux.HandleFunc("POST /api/cpb/v1/leases/{action}", s.handleBootLease)
 	mux.HandleFunc("GET /api/health", s.handleHealth)
 	mux.HandleFunc("GET /api/node/status", s.handleNodeStatus)
@@ -3792,11 +3794,8 @@ func (s *Server) syncEdgeOnce(ctx context.Context) error {
 	return nil
 }
 
-// scheduleOneAvailableAgentUpdate rolls a club forward gently: one idle,
-// connected Agent per edge synchronization. Local Controllers can retain
-// legacy idle names such as "blocked", "offline" or "sleeping" after a
-// restart. The Agent is the final authority and rejects occupied or frozen
-// sessions, so every non-busy state is eligible for a safe canary attempt.
+// scheduleOneAvailableAgentUpdate confirms the installed version independently
+// of the scheduling ACK. Agent receipts persist bounded retries across restarts.
 func (s *Server) scheduleOneAvailableAgentUpdate(ctx context.Context, clubID string) {
 	if (!s.edgeNodeMode() && !s.cloudNodeMode() && !s.managerNodeMode()) || strings.TrimSpace(clubID) == "" {
 		return
@@ -3804,105 +3803,105 @@ func (s *Server) scheduleOneAvailableAgentUpdate(ctx context.Context, clubID str
 	s.agentUpdateMu.Lock()
 	update := s.agentUpdate
 	s.agentUpdateMu.Unlock()
-	if strings.TrimSpace(update.Version) == "" {
+	if update.Version == "" {
 		return
 	}
-	rows, err := s.db.Query(ctx, `
-		SELECT external_pc_id
-		FROM pc_refs
-		WHERE club_id = $1
-		  AND COALESCE(status_cache, 'unknown') NOT IN ('occupied', 'frozen', 'deleted')
-		ORDER BY created_at
-	`, clubID)
+	rows, err := s.db.Query(ctx, `SELECT external_pc_id FROM pc_refs
+        WHERE club_id=$1 AND COALESCE(status_cache,'unknown') <> 'deleted' ORDER BY created_at`, clubID)
 	if err != nil {
 		return
 	}
-	defer rows.Close()
+	// Release the DB connection before network waits or another DB query.
+	var pcs []string
 	for rows.Next() {
-		var externalPCID string
-		if rows.Scan(&externalPCID) != nil || strings.TrimSpace(externalPCID) == "" {
+		var pc string
+		if rows.Scan(&pc) == nil {
+			pcs = append(pcs, pc)
+		}
+	}
+	rows.Close()
+	if rows.Err() != nil {
+		return
+	}
+	for _, pc := range pcs {
+		if !s.autoUpdateAllowsAgent(clubID, pc) {
 			continue
 		}
-		if !s.autoUpdateAllowsAgent(clubID, externalPCID) {
-			continue
-		}
+		now := time.Now().UTC()
 		s.agentUpdateMu.Lock()
-		alreadyScheduled := s.agentUpdateScheduled[externalPCID] == update.Version
+		if s.agentUpdateNextCheck == nil {
+			s.agentUpdateNextCheck = make(map[string]time.Time)
+		}
+		due := !now.Before(s.agentUpdateNextCheck[pc])
+		if due {
+			s.agentUpdateNextCheck[pc] = now.Add(30 * time.Second)
+		}
 		s.agentUpdateMu.Unlock()
-		if alreadyScheduled {
+		if !due {
+			continue
+		}
+		pollCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		status, statusErr := s.core.GetPCStatus(pollCtx, pc)
+		cancel()
+		if statusErr != nil {
+			s.noteAgentUpdate(pc, "status_unavailable", update.Version)
+			continue
+		}
+		action := agentUpdateAction(status, update.Version, now)
+		if action != "schedule" && !(action == "offline" && s.edgeNodeMode()) {
+			s.noteAgentUpdate(pc, action, update.Version)
+			continue
+		}
+		// Avoid paid/pending grants, reservations and CPB disk-maintenance leases.
+		var busy bool
+		err = s.db.QueryRow(ctx, `SELECT
+            EXISTS(SELECT 1 FROM game_access_grants g JOIN pc_refs p ON p.id=g.pc_ref_id WHERE p.club_id=$1 AND p.external_pc_id=$2 AND g.status IN ('pending','accepted')) OR
+            EXISTS(SELECT 1 FROM mobile_reservations r JOIN pc_refs p ON p.id=r.pc_ref_id WHERE p.club_id=$1 AND p.external_pc_id=$2 AND r.status IN ('confirmed','checked_in','started') AND r.starts_at+make_interval(mins=>r.duration_minutes+15)>now() AND r.starts_at<now()+interval '30 minutes') OR
+            EXISTS(SELECT 1 FROM boot_guard_leases l JOIN pc_refs p ON p.id=l.pc_ref_id WHERE p.club_id=$1 AND p.external_pc_id=$2 AND l.held)`, clubID, pc).Scan(&busy)
+		if err != nil || busy {
+			s.noteAgentUpdate(pc, "session_or_guard_pending", update.Version)
+			continue
+		}
+		if action == "offline" {
+			// Preserve the existing Cloud recovery route, but do not mistake
+			// its ACK for installation or resend an unobservable legacy update.
+			s.agentUpdateMu.Lock()
+			sent := s.agentUpdateScheduled[pc] == "cloud_scheduled_unconfirmed:"+update.Version
+			s.agentUpdateMu.Unlock()
+			if sent {
+				continue
+			}
+			relayCtx, relayCancel := context.WithTimeout(ctx, 20*time.Second)
+			relayErr := s.requestCloudAgentUpdate(relayCtx, clubID, pc, update)
+			relayCancel()
+			if relayErr == nil {
+				s.noteAgentUpdate(pc, "cloud_scheduled_unconfirmed", update.Version)
+				return
+			}
+			s.noteAgentUpdate(pc, "cloud_delivery_failed", update.Version)
 			continue
 		}
 		updateCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		err = s.dispatchAgentUpdate(updateCtx, externalPCID, update)
+		err = s.dispatchAgentUpdate(updateCtx, pc, update)
 		cancel()
 		if err != nil {
-			// A previously installed Agent can still be connected to Cloud while
-			// its local primary Controller route is stale. Ask Cloud to deliver the
-			// same signed artifact over that existing authenticated socket. The
-			// replacement rehydrates primary/Manager routes before it reconnects,
-			// so this is a one-time self-healing bridge, not a second controller.
-			if errors.Is(err, core.ErrAgentOffline) && s.edgeNodeMode() {
-				relayCtx, relayCancel := context.WithTimeout(ctx, 20*time.Second)
-				relayErr := s.requestCloudAgentUpdate(relayCtx, clubID, externalPCID, update)
-				relayCancel()
-				if relayErr == nil {
-					fmt.Printf("update_event component=agent action=scheduled version=%s club_id=%s external_pc_id=%s ring=%s channel=cloud_recovery\n", update.Version, clubID, externalPCID, s.cfg.AutoUpdateRing)
-					s.agentUpdateMu.Lock()
-					s.agentUpdateScheduled[externalPCID] = update.Version
-					s.agentUpdateLast = fmt.Sprintf("scheduled %s through Cloud recovery for %s", update.Version, externalPCID)
-					s.agentUpdateMu.Unlock()
-					return
-				}
-				err = fmt.Errorf("local delivery: %w; cloud recovery: %v", err, relayErr)
-			}
-			fmt.Printf("update_event component=agent action=deferred version=%s club_id=%s external_pc_id=%s reason=%q\n", update.Version, clubID, externalPCID, err.Error())
-			s.agentUpdateMu.Lock()
-			s.agentUpdateLast = fmt.Sprintf("deferred %s for %s: %s", update.Version, externalPCID, err)
-			s.agentUpdateMu.Unlock()
-			// Pre-auto-update Agents report an unknown command as invalid_state.
-			// Remember that one bootstrap exception instead of sending it the same
-			// unsupported command on every two-second edge sync. A manual
-			// transition install is required only for that legacy build.
-			if strings.HasPrefix(err.Error(), "invalid_state:") {
-				s.agentUpdateMu.Lock()
-				s.agentUpdateScheduled[externalPCID] = update.Version
-				s.agentUpdateMu.Unlock()
-			}
+			s.noteAgentUpdate(pc, "delivery_failed", update.Version)
 			continue
 		}
-		// This is intentionally structured: it is collected by the existing
-		// Controller logs and gives the rollout dashboard a stable event to
-		// aggregate by version, club and PC.
-		fmt.Printf("update_event component=agent action=scheduled version=%s club_id=%s external_pc_id=%s ring=%s\n", update.Version, clubID, externalPCID, s.cfg.AutoUpdateRing)
-		s.agentUpdateMu.Lock()
-		s.agentUpdateScheduled[externalPCID] = update.Version
-		s.agentUpdateLast = fmt.Sprintf("scheduled %s directly for %s", update.Version, externalPCID)
-		s.agentUpdateMu.Unlock()
-		return
+		s.noteAgentUpdate(pc, "scheduled_unconfirmed", update.Version)
+		return // one dispatch per sync
 	}
-	// A freshly recovered legacy Controller can have no local PC snapshot yet,
-	// while its explicit canary PC is already connected to Cloud. Do not wait
-	// for the next cloud pull: use that bounded recovery route directly.
-	if s.edgeNodeMode() {
-		for _, externalPCID := range s.cfg.AutoUpdateCanaryPCIDs {
-			externalPCID = strings.TrimSpace(externalPCID)
-			if externalPCID == "" || !s.autoUpdateAllowsAgent(clubID, externalPCID) {
-				continue
-			}
-			relayCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-			err := s.requestCloudAgentUpdate(relayCtx, clubID, externalPCID, update)
-			cancel()
-			s.agentUpdateMu.Lock()
-			if err == nil {
-				s.agentUpdateScheduled[externalPCID] = update.Version
-				s.agentUpdateLast = fmt.Sprintf("scheduled %s through Cloud recovery for %s", update.Version, externalPCID)
-			} else {
-				s.agentUpdateLast = fmt.Sprintf("deferred %s for %s: %s", update.Version, externalPCID, err)
-			}
-			s.agentUpdateMu.Unlock()
-			return
-		}
+}
+
+func (s *Server) noteAgentUpdate(pc, state, version string) {
+	s.agentUpdateMu.Lock()
+	defer s.agentUpdateMu.Unlock()
+	key := state + ":" + version
+	if s.agentUpdateScheduled[pc] != key {
+		fmt.Printf("update_event component=agent action=%s version=%s external_pc_id=%s\n", state, version, pc)
+		s.agentUpdateScheduled[pc] = key
 	}
+	s.agentUpdateLast = fmt.Sprintf("%s %s for %s", state, version, pc)
 }
 
 func (s *Server) autoUpdateAllowsAgent(clubID, externalPCID string) bool {
@@ -3977,7 +3976,7 @@ func (s *Server) startPendingEdgeGrants(ctx context.Context, clubID string) bool
 	}
 	rows, err := s.db.Query(ctx, `
 		SELECT g.id, g.pc_ref_id, p.external_pc_id, g.duration_minutes, g.duration_seconds,
-		       COALESCE(g.payment_order_id::text, ''), COALESCE(g.player_id::text, '')
+		       COALESCE(g.payment_order_id::text, ''), COALESCE(g.player_id::text, ''), g.source
 		FROM game_access_grants g
 		JOIN pc_refs p ON p.id = g.pc_ref_id
 		WHERE g.club_id = $1
@@ -4001,9 +4000,9 @@ func (s *Server) startPendingEdgeGrants(ctx context.Context, clubID string) bool
 	started := false
 	activeByPC := make(map[string]activeGrantRow)
 	for rows.Next() {
-		var grantID, pcID, externalPCID, paymentOrderID, playerID string
+		var grantID, pcID, externalPCID, paymentOrderID, playerID, source string
 		var durationMinutes, durationSeconds int
-		if err := rows.Scan(&grantID, &pcID, &externalPCID, &durationMinutes, &durationSeconds, &paymentOrderID, &playerID); err != nil {
+		if err := rows.Scan(&grantID, &pcID, &externalPCID, &durationMinutes, &durationSeconds, &paymentOrderID, &playerID, &source); err != nil {
 			continue
 		}
 		if durationSeconds <= 0 {
@@ -4061,13 +4060,23 @@ func (s *Server) startPendingEdgeGrants(ctx context.Context, clubID string) bool
 			DurationSeconds: durationSeconds,
 			DurationMinutes: secondsToMinutesCeil(durationSeconds),
 			GraceSeconds:    s.cfg.SessionGraceSeconds,
-			Source:          "online_payment",
+			Source:          source,
 			PaymentOrderID:  paymentOrderID,
 			ExtendURL:       extendURL,
 			CreatedAt:       time.Now().UTC().Format(time.RFC3339),
 		})
 		if err != nil {
-			_, _ = s.db.Exec(ctx, `UPDATE game_access_grants SET status = 'start_failed', last_error = $1 WHERE id = $2`, err.Error(), grantID)
+			// A WOL failure is returned before start_session reaches the Agent.
+			// Return a balance redemption in the same transaction that marks the
+			// grant failed; otherwise the player loses time without a session.
+			if source == "player_balance" && playerID != "" && strings.HasPrefix(err.Error(), "wol_failed:") {
+				if !s.refundPlayerBalance(ctx, playerID, clubID, durationSeconds, grantID, err.Error()) {
+					// Keep it retryable if the refund could not be committed.
+					_, _ = s.db.Exec(ctx, `UPDATE game_access_grants SET last_error = $1 WHERE id = $2 AND status = 'pending'`, err.Error(), grantID)
+				}
+			} else {
+				_, _ = s.db.Exec(ctx, `UPDATE game_access_grants SET status = 'start_failed', last_error = $1 WHERE id = $2`, err.Error(), grantID)
+			}
 			continue
 		}
 		coreSessionID := result.CoreSessionID

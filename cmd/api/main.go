@@ -98,13 +98,16 @@ func main() {
 	}
 
 	ctx := context.Background()
-	var localDatabase *embeddedpostgres.EmbeddedPostgres
+	var localDatabase localDatabaseProcess
 	if strings.EqualFold(cfg.LocalDatabaseMode, "embedded") {
 		localDatabase, err = startEmbeddedDatabase(cfg)
 		if err != nil {
 			log.Fatalf("start local database: %v", err)
 		}
 		defer func() {
+			if localDatabase == nil {
+				return
+			}
 			if err := localDatabase.Stop(); err != nil {
 				log.Printf("stop local database: %v", err)
 			}
@@ -413,7 +416,7 @@ func setupControllerNode(configPath, activationCode, activationURL, nodeName str
 	return nil
 }
 
-func startEmbeddedDatabase(cfg config.Config) (*embeddedpostgres.EmbeddedPostgres, error) {
+func startEmbeddedDatabase(cfg config.Config) (localDatabaseProcess, error) {
 	parsed, err := url.Parse(cfg.DatabaseURL)
 	if err != nil {
 		return nil, fmt.Errorf("parse DATABASE_URL: %w", err)
@@ -432,6 +435,23 @@ func startEmbeddedDatabase(cfg config.Config) (*embeddedpostgres.EmbeddedPostgre
 	databaseName := strings.TrimPrefix(parsed.Path, "/")
 	if databaseName == "" {
 		return nil, errors.New("embedded database requires a database name")
+	}
+	if localDatabasePortOpen(parsed.Hostname(), port) {
+		log.Printf("local PostgreSQL is already listening on %s:%d; reusing it", parsed.Hostname(), port)
+		return nil, nil
+	}
+	controlPath, installed, err := installedPostgresRuntime(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if installed {
+		log.Printf("starting installed PostgreSQL runtime without extracting binaries")
+		process, startErr := startInstalledPostgres(controlPath, cfg.LocalDatabaseDataDir, port)
+		if startErr != nil && localDatabasePortOpen(parsed.Hostname(), port) {
+			log.Printf("local PostgreSQL became available during startup; reusing it")
+			return nil, nil
+		}
+		return process, startErr
 	}
 	if err := os.MkdirAll(cfg.LocalDatabaseDataDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create local database data folder: %w", err)

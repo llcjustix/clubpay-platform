@@ -622,10 +622,10 @@ func (s *Server) redeemPlayerBalanceToPC(ctx context.Context, req redeemPlayerBa
 	return map[string]any{"success": true, "grant_id": grantID, "core_session_id": coreSessionID, "seconds_used": seconds, "minutes_used": minutes}, nil
 }
 
-func (s *Server) refundPlayerBalance(ctx context.Context, playerID, clubID string, seconds int, grantID, cause string) {
+func (s *Server) refundPlayerBalance(ctx context.Context, playerID, clubID string, seconds int, grantID, cause string) bool {
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
-		return
+		return false
 	}
 	defer tx.Rollback(ctx)
 	// A refund is valid only before a session can become active. If a late Agent
@@ -639,15 +639,15 @@ func (s *Server) refundPlayerBalance(ctx context.Context, playerID, clubID strin
 		RETURNING id::text
 	`, cause, grantID).Scan(&marked)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return
+		return false
 	}
 	if err != nil {
-		return
+		return false
 	}
 	if err := s.recordPlayerTime(ctx, tx, playerID, clubID, seconds, "session_start_refund", grantID, "", "session-refund:"+grantID); err != nil {
-		return
+		return false
 	}
-	_ = tx.Commit(ctx)
+	return tx.Commit(ctx) == nil
 }
 
 func stringOrEmpty(value *string) string {

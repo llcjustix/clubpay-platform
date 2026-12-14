@@ -29,9 +29,10 @@ type EventHandler func(context.Context, EventMessage) error
 type WakeHandler func(context.Context, string) error
 
 type WSController struct {
-	commandGate func(context.Context, string, string) (func(), error)
-	token       string
-	timeout     time.Duration
+	commandGate    func(context.Context, string, string) (func(), error)
+	token          string
+	timeout        time.Duration
+	statusSequence atomic.Uint64
 
 	// Agents publish an application heartbeat every 30 seconds.  A TCP
 	// connection can remain open when a VM is paused or a machine loses power,
@@ -152,7 +153,10 @@ func (c *WSController) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (c *WSController) GetPCStatus(ctx context.Context, externalPCID string) (PCStatus, error) {
-	result, err := c.sendCommand(ctx, externalPCID, "get_status", "status_"+safeCommandID(externalPCID)+"_"+unixMillis(), map[string]any{
+	// Guard and UI polls may start within the same millisecond. Each needs its
+	// own pending reply; a timestamp alone can overwrite another poll's waiter.
+	commandID := fmt.Sprintf("status_%s_%s_%d", safeCommandID(externalPCID), unixMillis(), c.statusSequence.Add(1))
+	result, err := c.sendCommand(ctx, externalPCID, "get_status", commandID, map[string]any{
 		"external_pc_id": externalPCID,
 	})
 	if err != nil {
@@ -173,6 +177,12 @@ func (c *WSController) GetPCStatus(ctx context.Context, externalPCID string) (PC
 	lastSeen := time.Now().UTC()
 	return PCStatus{
 		AgentCritical:    critical,
+		AgentVersion:     stringValue(payload, "agent_version"),
+		UpdateState:      stringValue(payload, "update_state"),
+		UpdateVersion:    stringValue(payload, "update_version"),
+		UpdateError:      stringValue(payload, "update_error"),
+		UpdateAttempt:    intValue(payload, "update_attempt"),
+		UpdateRetryAfter: stringValue(payload, "update_retry_after"),
 		ExternalPCID:     firstNonEmpty(stringValue(payload, "external_pc_id"), externalPCID),
 		Status:           status,
 		CurrentSessionID: stringValue(payload, "core_session_id", "current_session_id"),
@@ -338,12 +348,19 @@ func (c *WSController) UpdateAgent(ctx context.Context, externalPCID string, cmd
 	if strings.TrimSpace(cmd.Version) == "" || strings.TrimSpace(cmd.DownloadURL) == "" || strings.TrimSpace(cmd.ChecksumURL) == "" {
 		return fmt.Errorf("agent update artifact is incomplete")
 	}
-	_, err := c.sendCommand(ctx, externalPCID, "update_agent", "update_"+safeCommandID(externalPCID)+"_"+unixMillis(), map[string]any{
+	result, err := c.sendCommand(ctx, externalPCID, "update_agent", "update_"+safeCommandID(externalPCID)+"_"+unixMillis(), map[string]any{
 		"version":      cmd.Version,
 		"download_url": cmd.DownloadURL,
 		"checksum_url": cmd.ChecksumURL,
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	switch stringValue(result.Payload, "status") {
+	case "failed", "retry_exhausted", "retry_deferred":
+		return fmt.Errorf("agent_update_%s", stringValue(result.Payload, "status"))
+	}
+	return nil
 }
 
 var ErrAgentOffline = errors.New("agent_offline")

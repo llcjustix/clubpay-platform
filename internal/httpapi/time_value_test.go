@@ -131,11 +131,15 @@ func TestZoneValueIntegration(t *testing.T) {
 	}
 	// Price edits must not change the refund or the remaining session value.
 	_, _ = pool.Exec(ctx, `UPDATE zones SET hourly_price_tiyin=4500000 WHERE id=$1`, zone)
-	s.refundPlayerBalance(ctx, player, club, 1800, vip, "simulated start failure")
+	if !s.refundPlayerBalance(ctx, player, club, 1800, vip, "simulated start failure") {
+		t.Fatal("pending grant refund did not commit")
+	}
 	if currentUnits() != originalUnits {
 		t.Fatal("refund did not restore exact credit")
 	}
-	s.refundPlayerBalance(ctx, player, club, 1800, vip, "duplicate failure")
+	if s.refundPlayerBalance(ctx, player, club, 1800, vip, "duplicate failure") {
+		t.Fatal("duplicate refund claimed a second commit")
+	}
 	if currentUnits() != originalUnits {
 		t.Fatal("duplicate refund")
 	}
@@ -378,7 +382,9 @@ func TestZoneValueIntegration(t *testing.T) {
 	// into extra player time. Accepted grants are already owned by the session
 	// lifecycle, so refundPlayerBalance is a strict pending-only operation.
 	lateGrant := createEarlyEndGrant("late-agent-acknowledgement")
-	s.refundPlayerBalance(ctx, player, club, 3600, lateGrant, "agent command timeout")
+	if s.refundPlayerBalance(ctx, player, club, 3600, lateGrant, "agent command timeout") {
+		t.Fatal("accepted grant was reported as refunded")
+	}
 	var refundRows int
 	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM player_time_ledger WHERE idempotency_key='session-refund:' || $1::text`, lateGrant).Scan(&refundRows); err != nil {
 		t.Fatal(err)
