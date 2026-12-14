@@ -73,9 +73,9 @@ func TestZoneValueIntegration(t *testing.T) {
 	if err = pool.QueryRow(ctx, `INSERT INTO players(phone) VALUES('+998900000099') RETURNING id`).Scan(&player); err != nil {
 		t.Fatal(err)
 	}
-	grant := func(label string) string {
+	grant := func(label, status string) string {
 		var id string
-		if err := pool.QueryRow(ctx, `INSERT INTO game_access_grants(club_id,pc_ref_id,player_id,duration_minutes,duration_seconds,status,source) VALUES($1,$2,$3,60,3600,'accepted','player_balance') RETURNING id`, club, pc, player).Scan(&id); err != nil {
+		if err := pool.QueryRow(ctx, `INSERT INTO game_access_grants(club_id,pc_ref_id,player_id,duration_minutes,duration_seconds,status,source) VALUES($1,$2,$3,60,3600,$4,'player_balance') RETURNING id`, club, pc, player, status).Scan(&id); err != nil {
 			t.Fatal(label, err)
 		}
 		return id
@@ -100,7 +100,7 @@ func TestZoneValueIntegration(t *testing.T) {
 		}
 		return v
 	}
-	original := grant("standard")
+	original := grant("standard", "accepted")
 	record(3601, "session_remaining", original, "return-original")
 	originalUnits := int64(3601) * 1500000
 	if currentUnits() != originalUnits {
@@ -114,7 +114,7 @@ func TestZoneValueIntegration(t *testing.T) {
 	if _, err = pool.Exec(ctx, `UPDATE zones SET hourly_price_tiyin=3000000 WHERE id=$1`, zone); err != nil {
 		t.Fatal(err)
 	}
-	vip := grant("vip")
+	vip := grant("vip", "pending")
 	tx, _ := pool.Begin(ctx)
 	seconds, err := s.balanceSecondsForPC(ctx, tx, player, club, pc)
 	tx.Rollback(ctx)

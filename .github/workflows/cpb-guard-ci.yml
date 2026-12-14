@@ -26,9 +26,9 @@ jobs:
           go-version-file: go.mod
       - run: go vet ./...
       - run: go test -race ./...
-      - name: Test persistent CPB scheduling fence with PostgreSQL
+      - name: Test Controller and mobile HTTP flows including CPB guard with PostgreSQL
         env:
           MOBILE_TEST_DATABASE_URL: postgres://cpb_test:cpb_disposable_ci@127.0.0.1:5432/cpb_test?sslmode=disable
-        run: go test -race ./internal/httpapi -run TestBootGuard -count=1 -v
+        run: go test -race ./internal/httpapi -count=1 -v
       - name: Build Windows Controller
         run: GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -o ClubPay.Controller.exe ./cmd/api

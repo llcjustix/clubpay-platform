@@ -103,7 +103,7 @@ func TestMobileIntegration(t *testing.T) {
 	if err = clubdb.RunMigrations(ctx, pool, "../../migrations"); err != nil {
 		t.Fatal(err)
 	}
-	s := NewServer(config.Config{TelegramBotToken: "test-bot-pepper", TelegramBotUsername: "clubpay_test", TelegramWebhookSecret: "test-hook", MobileReturnBaseURL: "http://localhost:7357", FrontendBaseURL: "http://localhost:5173", PublicBaseURL: "http://localhost:8080", DefaultPaymentProvider: "mock", MobileTestPaymentsEnabled: true, MobileTestPaymentPhones: []string{"+998901234567"}, SessionGraceSeconds: 180}, pool, core.NewMockAdapter())
+	s := NewServer(config.Config{SMSUsername: "test-sms", SMSSecretKey: "test-sms-pepper", SMSService: 1, TelegramBotToken: "test-bot-pepper", TelegramBotUsername: "clubpay_test", TelegramWebhookSecret: "test-hook", MobileReturnBaseURL: "http://localhost:7357", FrontendBaseURL: "http://localhost:5173", PublicBaseURL: "http://localhost:8080", DefaultPaymentProvider: "mock", MobileTestPaymentsEnabled: true, MobileTestPaymentPhones: []string{"+998901234567"}, SessionGraceSeconds: 180}, pool, core.NewMockAdapter())
 	var mu sync.Mutex
 	var delivered string
 	original := http.DefaultClient
@@ -148,30 +148,40 @@ func TestMobileIntegration(t *testing.T) {
 	challenge := func(phone string) string {
 		return expect(201, "POST", "/api/mobile/auth/challenge", "", "", map[string]any{"phone": phone, "device_id": device})["challenge"].(string)
 	}
-	issueOTP := func(ch string, chat int64, phone string) string {
+	// New challenges use SMS. Capture only requests sent to the test transport.
+	oldSMS := mobileSMSHTTPClient
+	defer func() { mobileSMSHTTPClient = oldSMS }()
+	var deliveredPhone, deliveredCode string
+	mobileSMSHTTPClient = &http.Client{Transport: mobileTestTransport(func(r *http.Request) (*http.Response, error) {
+		var payload struct{ Message struct{ Phone, Text string } }
+		if r.Method != http.MethodPost || r.URL.String() != mobileSMSEndpoint || json.NewDecoder(r.Body).Decode(&payload) != nil {
+			return nil, fmt.Errorf("unexpected SMS request")
+		}
+		deliveredPhone = payload.Message.Phone
+		deliveredCode = regexp.MustCompile(`[0-9]{6}`).FindString(payload.Message.Text)
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"transactionid":1}`)), Header: make(http.Header)}, nil
+	})}
+	smsChallenge := func(phone string) (string, string) {
 		t.Helper()
-		message := telegramMessage{Text: "/start " + ch, Chat: telegramChat{ID: chat}, From: telegramUser{ID: chat, FirstName: "Test Player"}}
-		if _, err := s.processTelegramUpdate(ctx, telegramUpdate{Message: message}); err != nil {
-			t.Fatal(err)
+		deliveredPhone, deliveredCode = "", ""
+		ch := challenge(phone)
+		if deliveredPhone != strings.TrimPrefix(phone, "+") || deliveredCode == "" {
+			t.Fatal("SMS did not reach the expected test phone")
 		}
-		if _, err := s.processTelegramUpdate(ctx, telegramUpdate{Message: message}); err != nil {
-			t.Fatal(err)
-		}
-		message.Text = ""
-		message.Contact = telegramContact{PhoneNumber: phone, UserID: chat}
-		if _, err := s.processTelegramUpdate(ctx, telegramUpdate{Message: message}); err != nil {
-			t.Fatal(err)
-		}
-		mu.Lock()
-		text := delivered
-		mu.Unlock()
-		code := regexp.MustCompile(`[0-9]{6}`).FindString(text)
-		if code == "" {
-			t.Fatal("OTP not delivered")
-		}
-		return code
+		return ch, deliveredCode
 	}
-	ch := challenge("+998901234567")
+	// Historical Telegram rows exercise contact ownership separately. They
+	// must not become valid SMS sessions through the current verify route.
+	legacyChallenge := func(phone string) string {
+		t.Helper()
+		token := mobileSecret("m_")[:62]
+		if _, err := pool.Exec(ctx, `INSERT INTO mobile_auth_challenges(token_hash,phone,device_hash,status,expires_at)
+		    VALUES($1,$2,$3,'pending',now()+interval '5 minutes')`, hashToken(token), phone, hashToken(device)); err != nil {
+			t.Fatal(err)
+		}
+		return token
+	}
+	ch := legacyChallenge("+998901234567")
 	// A manually typed /start must offer the mobile contact flow rather than
 	// falling into the legacy voucher flow.
 	mu.Lock()
@@ -205,7 +215,7 @@ func TestMobileIntegration(t *testing.T) {
 	// one normal /start, their own contact must claim the matching pending
 	// mobile challenge and receive an OTP without entering voucher handling.
 	freshPhone := "+998905555556"
-	freshChallenge := challenge(freshPhone)
+	freshChallenge := legacyChallenge(freshPhone)
 	mu.Lock()
 	delivered = ""
 	mu.Unlock()
@@ -228,7 +238,7 @@ func TestMobileIntegration(t *testing.T) {
 	if freshOTP == "" {
 		t.Fatal("fresh mobile flow did not deliver an OTP")
 	}
-	expect(200, "POST", "/api/mobile/auth/verify", "", "", map[string]any{"challenge": freshChallenge, "device_id": device, "otp": freshOTP})
+	expect(401, "POST", "/api/mobile/auth/verify", "", "", map[string]any{"challenge": freshChallenge, "device_id": device, "otp": freshOTP})
 	// Wrong contact and forwarded contact cannot verify the requested phone.
 	msg := telegramMessage{Text: "/start " + ch, Chat: telegramChat{ID: 77}, From: telegramUser{ID: 77}}
 	if _, err = s.processTelegramUpdate(ctx, telegramUpdate{Message: msg}); err != nil {
@@ -256,6 +266,8 @@ func TestMobileIntegration(t *testing.T) {
 	if otp == "" {
 		t.Fatal("missing OTP")
 	}
+	expect(401, "POST", "/api/mobile/auth/verify", "", "", map[string]any{"challenge": ch, "device_id": device, "otp": otp})
+	ch, otp = smsChallenge("+998901234567")
 	verify := map[string]any{"challenge": ch, "device_id": device, "otp": otp}
 	expect(401, "POST", "/api/mobile/auth/verify", "", "", map[string]any{"challenge": ch, "device_id": strings.Repeat("x", 32), "otp": otp})
 	tokens := expect(200, "POST", "/api/mobile/auth/verify", "", "", verify)
@@ -280,7 +292,10 @@ func TestMobileIntegration(t *testing.T) {
 	mu.Lock()
 	delivered = ""
 	mu.Unlock()
-	ch = challenge(knownPhone)
+	ch = legacyChallenge(knownPhone)
+	if err = s.deliverMobileOTPToBoundTelegram(ctx, ch, knownPhone); err != nil {
+		t.Fatal(err)
+	}
 	mu.Lock()
 	knownMessage := delivered
 	mu.Unlock()
@@ -291,7 +306,9 @@ func TestMobileIntegration(t *testing.T) {
 	if knownOTP == "" {
 		t.Fatal("known mobile binding received no OTP digits")
 	}
-	expect(200, "POST", "/api/mobile/auth/verify", "", "", map[string]any{"challenge": ch, "device_id": device, "otp": knownOTP})
+	expect(401, "POST", "/api/mobile/auth/verify", "", "", map[string]any{"challenge": ch, "device_id": device, "otp": knownOTP})
+	ch, otp = smsChallenge(knownPhone)
+	expect(200, "POST", "/api/mobile/auth/verify", "", "", map[string]any{"challenge": ch, "device_id": device, "otp": otp})
 	var rawStored int
 	_ = pool.QueryRow(ctx, `SELECT count(*) FROM mobile_tokens WHERE token_hash=$1 OR token_hash=$2`, access, refresh).Scan(&rawStored)
 	if rawStored != 0 {
@@ -303,8 +320,7 @@ func TestMobileIntegration(t *testing.T) {
 	expect(200, "GET", "/api/mobile/me", access, "", nil)
 	expect(401, "POST", "/api/mobile/auth/refresh", "", "", map[string]any{"refresh_token": refresh, "device_id": device})
 	expect(401, "GET", "/api/mobile/me", access, "", nil)
-	ch = challenge("+998901234567")
-	otp = issueOTP(ch, 77, "+998901234567")
+	ch, otp = smsChallenge("+998901234567")
 	tokens = expect(200, "POST", "/api/mobile/auth/verify", "", "", map[string]any{"challenge": ch, "device_id": device, "otp": otp})
 	access = tokens["access_token"].(string)
 	// Seed game time directly in the fixture, preserving the existing ledger path.
@@ -403,8 +419,7 @@ func TestMobileIntegration(t *testing.T) {
 		t.Fatal("existing time was not auto-applied")
 	}
 	// Foreign mobile player cannot read the order/grant or operation.
-	ch2 := challenge("+998902222222")
-	otp2 := issueOTP(ch2, 88, "+998902222222")
+	ch2, otp2 := smsChallenge("+998902222222")
 	other := expect(200, "POST", "/api/mobile/auth/verify", "", "", map[string]any{"challenge": ch2, "device_id": device, "otp": otp2})["access_token"].(string)
 	expect(403, "POST", "/api/mobile/payments/test/success/"+invoice, other, "", nil)
 	expect(404, "GET", "/api/mobile/orders/"+invoice, other, "", nil)
@@ -492,8 +507,7 @@ func TestMobileIntegration(t *testing.T) {
 	expect(401, "GET", "/api/mobile/me", access, "", nil)
 	// OTP lockout and expiration.
 	_, _ = pool.Exec(ctx, `DELETE FROM mobile_rate_limits`)
-	ch = challenge("+998903333333")
-	otp = issueOTP(ch, 99, "+998903333333")
+	ch, otp = smsChallenge("+998903333333")
 	wrong := "000000"
 	if otp == wrong {
 		wrong = "111111"
@@ -502,8 +516,7 @@ func TestMobileIntegration(t *testing.T) {
 		expect(401, "POST", "/api/mobile/auth/verify", "", "", map[string]any{"challenge": ch, "device_id": device, "otp": wrong})
 	}
 	expect(401, "POST", "/api/mobile/auth/verify", "", "", map[string]any{"challenge": ch, "device_id": device, "otp": otp})
-	ch = challenge("+998904444444")
-	otp = issueOTP(ch, 100, "+998904444444")
+	ch, otp = smsChallenge("+998904444444")
 	_, _ = pool.Exec(ctx, `UPDATE mobile_auth_challenges SET otp_expires_at=$2 WHERE token_hash=$1`, hashToken(ch), time.Now().Add(-time.Second))
 	expect(401, "POST", "/api/mobile/auth/verify", "", "", map[string]any{"challenge": ch, "device_id": device, "otp": otp})
 	_, _ = pool.Exec(ctx, `DELETE FROM mobile_rate_limits`)
